@@ -36,6 +36,20 @@ def init_group_status():
         with open(STATUS_FILE, 'w') as f:
             json.dump(status, f)
 
+def assign_control_slot(g, now):
+    """コントロール群用：同時に複数人を受け入れ、空いている一番小さい番号（1〜10）を返す"""
+    done = g.setdefault("done", list(range(1, g["completed"] + 1)))  # 完了した番号
+    active = g.setdefault("active", {})                                # 実験中の番号 → 開始時刻
+    # 15分以上経った人は離脱とみなして番号を空ける
+    for k, t in list(active.items()):
+        if now - t > TIMEOUT_SEC:
+            del active[k]
+    for n in range(1, 11):
+        if n not in done and str(n) not in active:
+            active[str(n)] = now
+            return n
+    return None
+
 def assign_user_to_group():
     """最大10人まで同時に割り当て、空いているグループをロックする"""
     init_group_status()
@@ -48,11 +62,20 @@ def assign_user_to_group():
         for gid in range(1, NUM_GROUPS + 1):
             status.setdefault(f"group_{gid}", {"completed": 0, "active_since": None})
 
-        # 完了人数が少ないグループから順に割り当てる（実験群とコントロール群を並行して埋める）
-        order = sorted(range(1, NUM_GROUPS + 1), key=lambda gid: status[f"group_{gid}"]["completed"])
-
-        for group_id in order:
+        # グループ番号の小さい順に割り当てる（1つのグループを優先して埋める）
+        for group_id in range(1, NUM_GROUPS + 1):
             g = status[f"group_{group_id}"]
+
+            # コントロール群：継承が無いので同時に何人でも入れる（31→32→33…の順に埋まる）
+            if group_id in CONTROL_GROUPS:
+                n = assign_control_slot(g, now)
+                if n is not None:
+                    with open(STATUS_FILE, 'w') as f:
+                        json.dump(status, f)
+                    return group_id, n
+                continue
+
+            # 実験群：継承の順番を守るため、1グループにつき同時に1人だけ
             if g["completed"] < 10:
                 # 誰も実験していない、または前回のアクセスから15分以上経過（離脱）している場合
                 if g["active_since"] is None or (now - g["active_since"] > TIMEOUT_SEC):
@@ -66,15 +89,23 @@ def assign_user_to_group():
 
         return None, None # 全グループが現在「実験中」または「10人完了済み」の場合
 
-def complete_user_group(group_id):
+def complete_user_group(group_id, group_user_id):
     """実験が完了したらロックを解除し、完了人数を+1する"""
     with assignment_lock:
         with open(STATUS_FILE, 'r') as f:
             status = json.load(f)
 
         g = status[f"group_{group_id}"]
-        g["completed"] += 1
-        g["active_since"] = None # ロック解除
+        if group_id in CONTROL_GROUPS:
+            # コントロール群：その人の番号を「実験中」から「完了」に移す
+            done = g.setdefault("done", list(range(1, g["completed"] + 1)))
+            g.setdefault("active", {}).pop(str(group_user_id), None)
+            if group_user_id not in done:
+                done.append(group_user_id)
+            g["completed"] = len(done)
+        else:
+            g["completed"] += 1
+            g["active_since"] = None # ロック解除
 
         with open(STATUS_FILE, 'w') as f:
             json.dump(status, f)
@@ -281,7 +312,7 @@ def selection_stage():
         # スコア7以上（第5世代） または 第10世代の場合は、実験完了！
         get_relay(session['group_id']).save_best_genes(session['group_id'], [selected_gene])
         if not session.get('is_completed'):
-            complete_user_group(session['group_id'])
+            complete_user_group(session['group_id'], session['group_user_id'])
             session['is_completed'] = True
 
         return redirect(url_for('survey'))
