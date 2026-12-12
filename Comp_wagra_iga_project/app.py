@@ -6,6 +6,7 @@ import csv
 import wagara_decoder
 import genetic_engine
 import relay_manager
+import relay_manager_control  # コントロール群（継承なし）用
 from data_recorder import IGADatabase
 import threading
 import json
@@ -18,12 +19,20 @@ BASE_DIR = '/home/pokazii/mysite/Comp_wagra_iga_project'
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 STATUS_FILE = os.path.join(DATA_DIR, 'group_status.json')
 
+# ★グループ構成：1〜3 = 実験群（継承あり）、4〜6 = コントロール群（継承なし）。各10人
+NUM_GROUPS = 6
+CONTROL_GROUPS = {4, 5, 6}
+
+def get_relay(group_id):
+    """グループに応じて、継承あり／なしのリレーモジュールを返す"""
+    return relay_manager_control if group_id in CONTROL_GROUPS else relay_manager
+
 def init_group_status():
     if not os.path.exists(DATA_DIR):
         os.makedirs(DATA_DIR)
     if not os.path.exists(STATUS_FILE):
-        # ★グループ数を2つ（1, 2）に設定
-        status = {f"group_{i}": {"completed": 0, "active_since": None} for i in range(1, 4)}
+        # 全グループ（実験群＋コントロール群）の状態を作成
+        status = {f"group_{i}": {"completed": 0, "active_since": None} for i in range(1, NUM_GROUPS + 1)}
         with open(STATUS_FILE, 'w') as f:
             json.dump(status, f)
 
@@ -35,8 +44,14 @@ def assign_user_to_group():
             status = json.load(f)
 
         now = time.time()
-        # ★グループ数を2つ（1, 2）に合わせて修正
-        for group_id in range(1, 4):
+        # 既存のgroup_status.jsonに無いグループ（4〜6など）を自動で追加
+        for gid in range(1, NUM_GROUPS + 1):
+            status.setdefault(f"group_{gid}", {"completed": 0, "active_since": None})
+
+        # 完了人数が少ないグループから順に割り当てる（実験群とコントロール群を並行して埋める）
+        order = sorted(range(1, NUM_GROUPS + 1), key=lambda gid: status[f"group_{gid}"]["completed"])
+
+        for group_id in order:
             g = status[f"group_{group_id}"]
             if g["completed"] < 10:
                 # 誰も実験していない、または前回のアクセスから15分以上経過（離脱）している場合
@@ -49,7 +64,7 @@ def assign_user_to_group():
                     # グループIDと、そのグループの何人目かを返す
                     return group_id, g["completed"] + 1
 
-        return None, None # 全2グループが現在「実験中」または「10人完了済み」の場合
+        return None, None # 全グループが現在「実験中」または「10人完了済み」の場合
 
 def complete_user_group(group_id):
     """実験が完了したらロックを解除し、完了人数を+1する"""
@@ -129,7 +144,7 @@ def start_user():
     group_user_id = session.get('group_user_id')
 
     session['generation'] = 1
-    session['population'] = relay_manager.get_initial_population(group_id, group_user_id)
+    session['population'] = get_relay(group_id).get_initial_population(group_id, group_user_id)
     session['start_time'] = time.time()
     session['history'] = []
 
@@ -156,7 +171,9 @@ def experiment():
 
         # Determine inheritance flags
         inherited_flags = ["No"] * 9
-        if session['generation'] == 1 and session['group_user_id'] > 1:
+        # コントロール群は継承しないので常に全て "No"
+        if (session['generation'] == 1 and session['group_user_id'] > 1
+                and session['group_id'] not in CONTROL_GROUPS):
             seeds = relay_manager.load_seeds(session['group_id'])
             seed_count = min(session['group_user_id'] - 1, len(seeds), 9)
             used_seeds = seeds[-seed_count:] if seed_count > 0 else []
@@ -262,7 +279,7 @@ def selection_stage():
             return redirect(url_for('experiment'))
 
         # スコア7以上（第5世代） または 第10世代の場合は、実験完了！
-        relay_manager.save_best_genes(session['group_id'], [selected_gene])
+        get_relay(session['group_id']).save_best_genes(session['group_id'], [selected_gene])
         if not session.get('is_completed'):
             complete_user_group(session['group_id'])
             session['is_completed'] = True
